@@ -156,6 +156,14 @@ CREATE TABLE tenants (
   name TEXT NOT NULL,
   slug TEXT UNIQUE NOT NULL,
   mode TEXT CHECK (mode IN ('personal', 'team')) NOT NULL,
+  llm_config JSONB DEFAULT '{
+    "chat_provider": "openai",
+    "chat_model": "gpt-4o",
+    "chat_base_url": null,
+    "embedding_provider": "openai",
+    "embedding_model": "text-embedding-3-small",
+    "embedding_base_url": null
+  }',
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -735,7 +743,8 @@ src/routes/
 │   │   └── insights/+page.svelte   # Cross-contract intelligence
 │   └── settings/
 │       ├── +page.svelte            # Workspace settings
-│       └── members/+page.svelte    # Team management
+│       ├── members/+page.svelte    # Team management
+│       └── providers/+page.svelte  # LLM provider configuration
 ```
 
 ### Key UI Components
@@ -767,7 +776,15 @@ src/routes/
 - "View in graph" button
 - Export to JSON / Markdown
 
-**5. Knowledge Graph (Full Page)**
+**5. LLM Provider Configuration**
+- Provider selector: OpenAI / Anthropic / Ollama / LM Studio / Custom
+- Base URL field (pre-filled with defaults: `http://localhost:11434/v1` for Ollama, `http://localhost:1234/v1` for LM Studio)
+- Model name field (free text, e.g. `llama3.1`, `mistral`, `nomic-embed-text`)
+- Separate selectors for chat model and embedding model
+- "Test connection" button — sends a ping to the configured endpoint and shows latency
+- Saved per tenant in `llm_config`
+
+**6. Knowledge Graph (Full Page)**
 - 3D canvas filling the viewport
 - Left toolbar: filter by type, risk level, date range
 - Right panel: node detail drawer (slides in on click)
@@ -800,7 +817,7 @@ backend/
 ├── services/
 │   ├── pdf_extractor.py            # PyMuPDF + pdfplumber + OCR
 │   ├── chunker.py                  # Smart chunking
-│   ├── embedder.py                 # OpenAI embeddings
+│   ├── llm_provider.py             # Pluggable LLM + embedding abstraction
 │   ├── vector_store.py             # pgvector operations
 │   └── graph_builder.py            # Node/edge management
 └── prompts/
@@ -809,6 +826,65 @@ backend/
     ├── linter_system.txt
     └── qa_system.txt
 ```
+
+### LLM Provider Abstraction
+
+All LLM and embedding calls go through a single `LLMProvider` class so the rest of the codebase never talks to a specific vendor directly. The provider is instantiated per-request using the tenant's `llm_config`.
+
+```python
+# backend/services/llm_provider.py
+import os
+from openai import OpenAI
+
+PROVIDER_DEFAULTS = {
+    "openai":    {"base_url": "https://api.openai.com/v1", "api_key_env": "OPENAI_API_KEY"},
+    "ollama":    {"base_url": "http://localhost:11434/v1",  "api_key": "ollama"},
+    "lm_studio": {"base_url": "http://localhost:1234/v1",   "api_key": "lm-studio"},
+    "custom":    {"base_url": None,                         "api_key": "custom"},
+}
+
+class LLMProvider:
+    def __init__(self, config: dict):
+        chat_provider = config.get("chat_provider", "openai")
+        defaults = PROVIDER_DEFAULTS[chat_provider]
+
+        self.client = OpenAI(
+            base_url=config.get("chat_base_url") or defaults["base_url"],
+            api_key=config.get("api_key") or os.getenv(
+                defaults.get("api_key_env", ""), defaults.get("api_key", "local")
+            )
+        )
+        self.chat_model = config.get("chat_model", "gpt-4o")
+
+        embed_provider = config.get("embedding_provider", "openai")
+        embed_defaults = PROVIDER_DEFAULTS[embed_provider]
+        self.embed_client = OpenAI(
+            base_url=config.get("embedding_base_url") or embed_defaults["base_url"],
+            api_key=os.getenv(
+                embed_defaults.get("api_key_env", ""), embed_defaults.get("api_key", "local")
+            )
+        )
+        self.embedding_model = config.get("embedding_model", "text-embedding-3-small")
+
+    def chat(self, messages: list, **kwargs) -> str:
+        response = self.client.chat.completions.create(
+            model=self.chat_model,
+            messages=messages,
+            **kwargs
+        )
+        return response.choices[0].message.content
+
+    def embed(self, text: str) -> list[float]:
+        response = self.embed_client.embeddings.create(
+            model=self.embedding_model,
+            input=text
+        )
+        return response.data[0].embedding
+```
+
+> **Ollama models to know:** `llama3.1` or `mistral` for chat, `nomic-embed-text` or `mxbai-embed-large` for embeddings.
+>
+> **Tool use note:** The procurement co-pilot uses structured JSON output via tool/function calling. This works natively with OpenAI and with Ollama models that support it (`llama3.1`, `qwen2.5`). If the configured model does not support tool use, the agent falls back to prompted JSON extraction.
 
 ### Ingestion Flow (Detailed)
 
@@ -1173,10 +1249,33 @@ All services (Next.js, FastAPI, Celery worker, Redis, Postgres + pgvector) start
 | `NEXT_PUBLIC_SUPABASE_URL` | Supabase project URL |
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Supabase anon key |
 | `SUPABASE_SERVICE_ROLE_KEY` | Supabase service role (backend only) |
-| `OPENAI_API_KEY` | Embeddings (text-embedding-3-small) |
-| `ANTHROPIC_API_KEY` | Procurement agent (Claude) |
+| `OPENAI_API_KEY` | Required if using OpenAI for chat or embeddings |
+| `ANTHROPIC_API_KEY` | Required if using Anthropic (Claude) for the procurement agent |
+| `OLLAMA_BASE_URL` | Optional — defaults to `http://localhost:11434/v1` when Ollama is selected |
 | `REDIS_URL` | Celery broker |
 | `DATABASE_URL` | Postgres connection string |
+
+### Running Fully Locally (No Cloud API Keys)
+
+To run with no external API keys at all, install [Ollama](https://ollama.com) and pull two models:
+
+```bash
+ollama pull llama3.1          # chat / wiki compiler / Q&A
+ollama pull nomic-embed-text  # embeddings
+```
+
+Then set each tenant's `llm_config` to:
+
+```json
+{
+  "chat_provider": "ollama",
+  "chat_model": "llama3.1",
+  "embedding_provider": "ollama",
+  "embedding_model": "nomic-embed-text"
+}
+```
+
+Quality will be lower than GPT-4o but the entire pipeline works offline. LM Studio can be used as a drop-in replacement — just change the `base_url` to `http://localhost:1234/v1`.
 
 ### Deployment Options
 
